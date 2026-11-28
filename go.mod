@@ -285,4 +285,4 @@ require (
 	golang.org/x/term v0.47.0
 )
 
-replace github.com/t3rm1n4l/go-mega => github.com/Santuzius/go-mega v0.0.0-20261128155825-f83455e71f70
+replace github.com/t3rm1n4l/go-mega => github.com/Santuzius/go-mega v0.0.0-20261128174446-9ee1a0ae0716
