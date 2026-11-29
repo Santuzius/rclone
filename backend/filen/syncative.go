@@ -1,0 +1,323 @@
+package filen
+
+// Added for Syncative: queries of the account's event log (POST /v3/user/events), which Filen keeps across sessions and which names the item of each file and folder event by UUID (info.uuid, as listings name items). ItemChangesSince reports those items as they are now, read with /v3/file and /v3/dir, so Syncative can place them by the folders it knows without listing.
+//
+// The log answers newest first, 100 events per page, each older than the given Unix second; event IDs aren't in time order. A position is therefore the second of the newest event seen and the UUIDs of the events of that second already seen.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/FilenCloudDienste/filen-sdk-go/filen/client"
+	"github.com/FilenCloudDienste/filen-sdk-go/filen/crypto"
+	"github.com/FilenCloudDienste/filen-sdk-go/filen/types"
+	"github.com/FilenCloudDienste/filen-sdk-go/filen/util"
+	"github.com/rclone/rclone/fs"
+	"golang.org/x/sync/errgroup"
+)
+
+// ItemChange is one item of the event log as it is now, named by UUID as listings name it (Object.ID, Directory.ID).
+type ItemChange struct {
+	ID string
+	// ParentID is the UUID of the folder holding the item.
+	ParentID string
+	// Name in rclone's standard encoding, as listings give it.
+	Name    string
+	IsDir   bool
+	ModTime time.Time
+	// Gone: trashed, deleted or replaced by a newer version, with everything below it.
+	Gone bool
+}
+
+// ChangesRoot returns the UUID of folder dir below the root, as listings name it; fs.ErrorDirNotFound when it is missing.
+func (f *Fs) ChangesRoot(ctx context.Context, dir string) (string, error) {
+	directory, err := f.filen.FindDirectory(ctx, f.resolvePath(f.Enc.FromStandardPath(dir)))
+	if err != nil {
+		return "", err
+	}
+	if directory == nil {
+		return "", fs.ErrorDirNotFound
+	}
+	return directory.GetUUID(), nil
+}
+
+// LatestItemEvent returns where the event log stands now, for ItemChangesSince.
+func (f *Fs) LatestItemEvent(ctx context.Context) (string, error) {
+	page, err := f.eventPage(ctx, newestBound())
+	if err != nil {
+		return "", err
+	}
+	return position{}.after(page).String(), nil
+}
+
+// ItemChangesSince returns the items of the events after position since, and the position after them. relist: the log can't be followed from since (too many events, or all files were deleted at once); next is then where it stands now.
+func (f *Fs) ItemChangesSince(ctx context.Context, since string) (next string, relist bool, items []ItemChange, err error) {
+	from, err := parsePosition(since)
+	if err != nil {
+		return "", false, nil, err
+	}
+	var found []event
+	bound := newestBound()
+	for pages := 0; ; pages++ {
+		if pages == maxEventPages {
+			next, err = f.LatestItemEvent(ctx)
+			return next, true, nil, err
+		}
+		page, err := f.eventPage(ctx, bound)
+		if err != nil {
+			return "", false, nil, err
+		}
+		reached := false
+		for _, e := range page {
+			if e.Timestamp < from.second {
+				reached = true
+				continue
+			}
+			if !from.seen(e) && !slices.ContainsFunc(found, func(o event) bool { return o.UUID == e.UUID }) {
+				found = append(found, e)
+			}
+		}
+		if reached || len(page) < eventPageSize {
+			break
+		}
+		// The next page repeats the oldest second of this one, which may go on beyond it; a page of one second only can't be followed further.
+		oldest := page[len(page)-1].Timestamp
+		if oldest+1 >= bound {
+			next, err = f.LatestItemEvent(ctx)
+			return next, true, nil, err
+		}
+		bound = oldest + 1
+	}
+	for _, e := range found {
+		if e.Type == "deleteAll" {
+			next, err = f.LatestItemEvent(ctx)
+			return next, true, nil, err
+		}
+	}
+	items, err = f.itemsOf(ctx, found)
+	if err != nil {
+		return "", false, nil, err
+	}
+	return from.after(found).String(), false, items, nil
+}
+
+const (
+	eventPageSize = 100
+	// maxEventPages bounds a query to 5000 events; more since a position cost more requests than a listing.
+	maxEventPages = 50
+	// itemLookups is how many items are looked up at once.
+	itemLookups = 8
+)
+
+// newestBound is the bound of the log's first page: a day ahead, so a clock behind the server's still sees the newest events.
+func newestBound() int64 {
+	return time.Now().Unix() + 24*60*60
+}
+
+// event is one entry of the event log.
+type event struct {
+	UUID      string `json:"uuid"`
+	Timestamp int64  `json:"timestamp"`
+	Type      string `json:"type"`
+	Info      struct {
+		// UUID of the file or folder the event is about.
+		UUID string `json:"uuid"`
+	} `json:"info"`
+}
+
+// eventPage returns the newest events older than Unix second bound, newest first.
+func (f *Fs) eventPage(ctx context.Context, bound int64) ([]event, error) {
+	var out struct {
+		Events []event `json:"events"`
+	}
+	err := f.pacer.Call(func() (bool, error) {
+		_, err := f.filen.Client.RequestData(ctx, "POST", client.GatewayURL("/v3/user/events"), map[string]any{"filter": "all", "timestamp": bound}, &out)
+		return shouldRetry(ctx, err)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("filen: event log: %w", err)
+	}
+	slices.SortStableFunc(out.Events, func(a, b event) int { return int(b.Timestamp - a.Timestamp) })
+	return out.Events, nil
+}
+
+// position is where the event log was read up to: the newest second seen and the events of that second already seen.
+type position struct {
+	second int64
+	uuids  []string
+}
+
+func parsePosition(s string) (position, error) {
+	second, uuids, _ := strings.Cut(s, ":")
+	n, err := strconv.ParseInt(second, 10, 64)
+	if err != nil {
+		return position{}, fmt.Errorf("filen: bad event log position %q", s)
+	}
+	p := position{second: n}
+	if uuids != "" {
+		p.uuids = strings.Split(uuids, ",")
+	}
+	return p, nil
+}
+
+func (p position) String() string {
+	return strconv.FormatInt(p.second, 10) + ":" + strings.Join(p.uuids, ",")
+}
+
+func (p position) seen(e event) bool {
+	return e.Timestamp == p.second && slices.Contains(p.uuids, e.UUID)
+}
+
+// after is the position once events, all at or after p, are seen too.
+func (p position) after(events []event) position {
+	next := position{second: p.second, uuids: slices.Clone(p.uuids)}
+	for _, e := range events {
+		switch {
+		case e.Timestamp > next.second:
+			next = position{second: e.Timestamp, uuids: []string{e.UUID}}
+		case e.Timestamp == next.second && !slices.Contains(next.uuids, e.UUID):
+			next.uuids = append(next.uuids, e.UUID)
+		}
+	}
+	return next
+}
+
+// itemKind tells whether an event of type t is about a file (false) or a folder (true); ok is false for events about no item, such as sign-ins.
+func itemKind(t string) (isDir bool, ok bool) {
+	switch t {
+	case "fileUploaded", "fileVersioned", "fileRestored", "versionedFileRestored", "fileMoved", "fileRenamed", "fileMetadataChanged", "fileTrash", "fileRm", "deleteFilePermanently":
+		return false, true
+	case "folderTrash", "folderMoved", "folderRenamed", "folderMetadataChanged", "subFolderCreated", "baseFolderCreated", "folderRestored", "deleteFolderPermanently":
+		return true, true
+	}
+	return false, false
+}
+
+// itemsOf returns the items events are about, as they are now, oldest event's item first.
+func (f *Fs) itemsOf(ctx context.Context, events []event) ([]ItemChange, error) {
+	type item struct {
+		uuid  string
+		isDir bool
+	}
+	var wanted []item
+	for i := len(events) - 1; i >= 0; i-- {
+		e := events[i]
+		isDir, ok := itemKind(e.Type)
+		if !ok || e.Info.UUID == "" {
+			continue
+		}
+		it := item{e.Info.UUID, isDir}
+		if !slices.Contains(wanted, it) {
+			wanted = append(wanted, it)
+		}
+	}
+	items := make([]ItemChange, len(wanted))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(itemLookups)
+	for i, it := range wanted {
+		g.Go(func() error {
+			var err error
+			if it.isDir {
+				items[i], err = f.dirChange(gctx, it.uuid)
+			} else {
+				items[i], err = f.fileChange(gctx, it.uuid)
+			}
+			return err
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// lookup posts {uuid} to the API's endpoint into out; gone: the item doesn't exist (any more).
+func (f *Fs) lookup(ctx context.Context, endpoint, uuid string, out any) (gone bool, err error) {
+	err = f.pacer.Call(func() (bool, error) {
+		_, err := f.filen.Client.RequestData(ctx, "POST", client.GatewayURL(endpoint), map[string]any{"uuid": uuid}, out)
+		if isNotFound(err) {
+			return false, err
+		}
+		return shouldRetry(ctx, err)
+	})
+	if isNotFound(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("filen: %s %s: %w", endpoint, uuid, err)
+	}
+	return false, nil
+}
+
+// isNotFound: the API answered err for an item that doesn't exist, with code file_not_found or folder_not_found.
+func isNotFound(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "file_not_found") || strings.Contains(err.Error(), "folder_not_found"))
+}
+
+func (f *Fs) fileChange(ctx context.Context, uuid string) (ItemChange, error) {
+	var out struct {
+		Parent    string `json:"parent"`
+		Metadata  string `json:"metadata"`
+		Trash     bool   `json:"trash"`
+		Versioned bool   `json:"versioned"`
+	}
+	gone, err := f.lookup(ctx, "/v3/file", uuid, &out)
+	if err != nil {
+		return ItemChange{}, err
+	}
+	if gone || out.Trash || out.Versioned {
+		return ItemChange{ID: uuid, Gone: true}, nil
+	}
+	decrypted, err := f.filen.DecryptMeta(crypto.EncryptedString(out.Metadata))
+	if err != nil {
+		return ItemChange{}, fmt.Errorf("filen: metadata of file %s: %w", uuid, err)
+	}
+	var meta types.FileMetadata
+	if err := json.Unmarshal([]byte(decrypted), &meta); err != nil {
+		return ItemChange{}, fmt.Errorf("filen: metadata of file %s: %w", uuid, err)
+	}
+	return ItemChange{
+		ID:       uuid,
+		ParentID: out.Parent,
+		Name:     f.Enc.ToStandardName(meta.Name),
+		ModTime:  util.TimestampToTime(int64(meta.LastModified)),
+	}, nil
+}
+
+func (f *Fs) dirChange(ctx context.Context, uuid string) (ItemChange, error) {
+	var out struct {
+		Parent        string `json:"parent"`
+		NameEncrypted string `json:"nameEncrypted"`
+		Trash         bool   `json:"trash"`
+	}
+	gone, err := f.lookup(ctx, "/v3/dir", uuid, &out)
+	if err != nil {
+		return ItemChange{}, err
+	}
+	if gone || out.Trash {
+		return ItemChange{ID: uuid, IsDir: true, Gone: true}, nil
+	}
+	decrypted, err := f.filen.DecryptMeta(crypto.EncryptedString(out.NameEncrypted))
+	if err != nil {
+		return ItemChange{}, fmt.Errorf("filen: name of folder %s: %w", uuid, err)
+	}
+	var meta types.DirectoryMetaData
+	if err := json.Unmarshal([]byte(decrypted), &meta); err != nil {
+		return ItemChange{}, fmt.Errorf("filen: name of folder %s: %w", uuid, err)
+	}
+	if meta.Name == "" {
+		return ItemChange{}, errors.New("filen: folder " + uuid + " has no name")
+	}
+	return ItemChange{
+		ID:       uuid,
+		ParentID: out.Parent,
+		Name:     f.Enc.ToStandardName(meta.Name),
+		IsDir:    true,
+	}, nil
+}

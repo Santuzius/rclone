@@ -286,3 +286,5 @@ require (
 )
 
 replace github.com/t3rm1n4l/go-mega => github.com/Santuzius/go-mega v0.0.0-20261128174446-9ee1a0ae0716
+
+replace github.com/FilenCloudDienste/filen-sdk-go => github.com/Santuzius/filen-sdk-go v0.0.0-20261129165001-99f0b386549f

@@ -322,7 +322,8 @@ func (f *Fs) Precision() time.Duration {
 
 // Hashes returns the supported hash sets.
 func (f *Fs) Hashes() hash.Set {
-	return hash.Set(hash.BLAKE3)
+	// SHA-512 for Syncative: Filen's own apps (its TypeScript SDK) write only that one, the Go SDK in Syncative's fork writes both.
+	return hash.NewHashSet(hash.BLAKE3, hash.SHA512)
 }
 
 // Features returns the optional features of this Fs
@@ -784,10 +785,10 @@ func (o *Object) Size() int64 {
 // Hash returns the selected checksum of the file
 // If no checksum is available it returns ""
 func (o *Object) Hash(ctx context.Context, ty hash.Type) (string, error) {
-	if ty != hash.BLAKE3 {
+	if ty != hash.BLAKE3 && ty != hash.SHA512 {
 		return "", hash.ErrUnsupported
 	}
-	if o.file.Hash == "" {
+	if o.file.Hash == "" && o.file.SHA512 == "" {
 		foundFile, err := o.fs.filen.FindFile(ctx, o.fs.resolvePath(o.path))
 		if err != nil {
 			return "", err
@@ -796,6 +797,9 @@ func (o *Object) Hash(ctx context.Context, ty hash.Type) (string, error) {
 			return "", fs.ErrorObjectNotFound
 		}
 		o.file = foundFile
+	}
+	if ty == hash.SHA512 {
+		return o.file.SHA512, nil
 	}
 	return o.file.Hash, nil
 }
