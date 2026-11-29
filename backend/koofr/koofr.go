@@ -20,6 +20,7 @@ import (
 	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/lib/encoder"
+	"github.com/rclone/rclone/lib/eventlog"
 
 	httpclient "github.com/koofr/go-httpclient"
 	koofrclient "github.com/koofr/go-koofrclient"
@@ -114,7 +115,7 @@ type Fs struct {
 	opt      Options
 	features *fs.Features
 	client   *koofrclient.KoofrClient
-	events   *eventLog // Added for Syncative: what the event stream reported (syncative.go)
+	events   *eventlog.Log // Added for Syncative: what the event stream reported (syncative.go)
 }
 
 // An Object on the remote Koofr Fs
@@ -334,7 +335,7 @@ func NewFsFromOptions(ctx context.Context, name, root string, opt *Options) (ff 
 		root:   root,
 		opt:    *opt,
 		client: client,
-		events: newEventLog(),
+		events: eventlog.New(),
 	}
 	f.features = (&fs.Features{
 		CaseInsensitive:         true,

@@ -34,6 +34,7 @@ import (
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/list"
 	"github.com/rclone/rclone/lib/encoder"
+	"github.com/rclone/rclone/lib/eventlog"
 	"github.com/rclone/rclone/lib/multipart"
 	"github.com/rclone/rclone/lib/oauthutil"
 	"github.com/rclone/rclone/lib/pacer"
@@ -519,6 +520,9 @@ type Fs struct {
 	apiSrv           *rest.Client
 	pacer            *fs.Pacer
 	tokenRenewer     *oauthutil.Renew // renew the token on expiry
+	// Added for Syncative: the access token for the event stream, and what the stream reported (syncative.go)
+	tokenSource *oauthutil.TokenSource
+	events      *eventlog.Log
 }
 
 // Object describes a jottacloud object
@@ -998,6 +1002,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		jfsSrv: rest.NewClient(oAuthClient).SetRoot(jfsURL),
 		apiSrv: rest.NewClient(oAuthClient).SetRoot(apiURL),
 		pacer:  fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant))),
+
+		tokenSource: ts,
+		events:      eventlog.New(),
 	}
 	f.features = (&fs.Features{
 		CaseInsensitive:         true,
@@ -1731,6 +1738,7 @@ func (f *Fs) CleanUp(ctx context.Context) error {
 // Shutdown shutdown the fs
 func (f *Fs) Shutdown(ctx context.Context) error {
 	f.tokenRenewer.Shutdown()
+	f.events.Stop() // Added for Syncative
 	return nil
 }
 
