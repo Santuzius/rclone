@@ -114,6 +114,7 @@ type Fs struct {
 	opt      Options
 	features *fs.Features
 	client   *koofrclient.KoofrClient
+	events   *eventLog // Added for Syncative: what the event stream reported (syncative.go)
 }
 
 // An Object on the remote Koofr Fs
@@ -333,6 +334,7 @@ func NewFsFromOptions(ctx context.Context, name, root string, opt *Options) (ff 
 		root:   root,
 		opt:    *opt,
 		client: client,
+		events: newEventLog(),
 	}
 	f.features = (&fs.Features{
 		CaseInsensitive:         true,
