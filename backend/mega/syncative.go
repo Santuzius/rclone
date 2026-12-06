@@ -4,6 +4,7 @@ package mega
 
 import (
 	"context"
+	"fmt"
 	"path"
 	"time"
 
@@ -35,11 +36,14 @@ func (f *Fs) ChangesRoot(ctx context.Context, dir string) (string, error) {
 
 // LatestItemEvent returns where the change log stands now, for ItemChangesSince.
 func (f *Fs) LatestItemEvent(ctx context.Context) (string, error) {
-	return f.srv.ChangePosition(), nil
+	return f.ChangesStartToken(ctx)
 }
 
 // ItemChangesSince returns the nodes that changed after position since, and the position after them. relist: the log doesn't reach back to since; next is then where it stands now.
 func (f *Fs) ItemChangesSince(ctx context.Context, since string) (next string, relist bool, items []ItemChange, err error) {
+	if err := f.streamError(); err != nil {
+		return "", false, nil, err
+	}
 	next, changes, ok := f.srv.ChangesSince(since)
 	if !ok {
 		return next, true, nil, nil
@@ -90,11 +94,25 @@ func (f *Fs) inDrive(node *mega.Node) ([]*mega.Node, bool) {
 
 // ChangesStartToken returns where the change log stands now, for ChangesSince.
 func (f *Fs) ChangesStartToken(ctx context.Context) (string, error) {
+	if err := f.streamError(); err != nil {
+		return "", err
+	}
 	return f.srv.ChangePosition(), nil
+}
+
+// streamError tells why the node tree stopped following the event stream (the session ended); nil while it follows.
+func (f *Fs) streamError() error {
+	if err := f.srv.StreamError(); err != nil {
+		return fmt.Errorf("mega: the node tree no longer follows the account's changes: %w", err)
+	}
+	return nil
 }
 
 // ChangesSince calls notifyFunc for the folders below the root that changed after position since: the folder a changed node left, the folder holding it now, and a changed folder itself. Returns the position after them; "" when the log doesn't reach back to since.
 func (f *Fs) ChangesSince(ctx context.Context, notifyFunc func(string, fs.EntryType), since string) (string, error) {
+	if err := f.streamError(); err != nil {
+		return "", err
+	}
 	next, changes, ok := f.srv.ChangesSince(since)
 	if !ok {
 		return "", nil

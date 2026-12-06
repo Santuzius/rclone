@@ -112,6 +112,8 @@ require (
 	storj.io/uplink v1.14.5
 )
 
+require github.com/coder/websocket v1.8.15
+
 require (
 	cloud.google.com/go/auth v0.24.1-0.20261001053825-dbc26066f70a // indirect
 	cloud.google.com/go/auth/oauth2adapt v0.3.0 // indirect
@@ -157,7 +159,6 @@ require (
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
 	github.com/cloudflare/circl v1.6.4 // indirect
 	github.com/cloudsoda/sddl v0.0.0-20250224235906-926454e91efc // indirect
-	github.com/coder/websocket v1.8.15 // indirect
 	github.com/cpuguy83/go-md2man/v2 v2.0.7 // indirect
 	github.com/creasty/defaults v1.8.0 // indirect
 	github.com/cronokirby/saferith v0.33.1-0.20250226174546-1f11f94ce488 // indirect
@@ -286,6 +287,6 @@ require (
 	golang.org/x/term v0.47.0
 )
 
-replace github.com/t3rm1n4l/go-mega => github.com/Santuzius/go-mega v0.0.0-20261128174446-9ee1a0ae0716
+replace github.com/t3rm1n4l/go-mega => github.com/Santuzius/go-mega v0.0.0-20261206115734-79589ab3ee3e
 
 replace github.com/FilenCloudDienste/filen-sdk-go => github.com/Santuzius/filen-sdk-go v0.0.0-20261129165001-99f0b386549f

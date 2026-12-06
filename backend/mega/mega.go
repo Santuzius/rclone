@@ -579,6 +579,10 @@ func (f *Fs) list(ctx context.Context, dir *mega.Node, fn listFn) (found bool, e
 // This should return ErrDirNotFound if the directory isn't
 // found.
 func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err error) {
+	// Added for Syncative: listings come from the node tree in memory, which goes stale once it stops following the event stream.
+	if err := f.srv.StreamError(); err != nil {
+		return nil, fmt.Errorf("the node tree no longer follows the account's changes: %w", err)
+	}
 	dirNode, err := f.lookupDir(ctx, dir)
 	if err != nil {
 		return nil, err
