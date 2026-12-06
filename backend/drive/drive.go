@@ -877,6 +877,7 @@ type Fs struct {
 	permissions      map[string]*drive.Permission // map permission IDs to Permissions
 	tokenSource      *oauthutil.TokenSource       // the OAuth token's source; nil for service accounts and env auth
 	lastRenewal      *atomic.Int64                // when renewAfterRefusal last expired the token, in Unix nanoseconds; shared with copies of the Fs, as is the token source
+	changePaths      *changePaths                 // where listings saw files and shortcuts, for the change log (syncative.go); added for Syncative
 }
 
 type baseObject struct {
@@ -1437,6 +1438,7 @@ func newFs(ctx context.Context, name, path string, m configmap.Mapper) (*Fs, err
 		listRmu:         new(sync.Mutex),
 		listRempties:    make(map[string]struct{}),
 		dirResourceKeys: new(sync.Map),
+		changePaths:     newChangePaths(),
 		permissionsMu:   new(sync.Mutex),
 		permissions:     make(map[string]*drive.Permission),
 		tokenSource:     tokenSource,
@@ -1563,6 +1565,7 @@ func NewFs(ctx context.Context, name, path string, m configmap.Mapper) (fs.Fs, e
 }
 
 func (f *Fs) newBaseObject(ctx context.Context, remote string, info *drive.File) (o baseObject, err error) {
+	f.changePaths.saw(remote, info) // Added for Syncative
 	modifiedDate := info.ModifiedTime
 	if f.opt.UseCreatedDate {
 		modifiedDate = info.CreatedTime
@@ -3346,8 +3349,10 @@ func (f *Fs) Untrash(ctx context.Context, id string) error {
 }
 
 // ChangesSince calls notifyFunc for every change after token, as ChangeNotify does, and returns the token after them; "" when the log gave none. Like ChangeNotify it reports only changes in folders the directory cache knows. Added for Syncative.
+//
+// Unlike ChangeNotify it also names files the directory cache doesn't know, through the paths listings gave them (syncative.go): one deleted for good or moved out of the known folders, and the target of a shortcut. It asks for changes outside My Drive too, which a shortcut may point to.
 func (f *Fs) ChangesSince(ctx context.Context, notifyFunc func(string, fs.EntryType), token string) (string, error) {
-	return f.changeNotifyRunner(ctx, notifyFunc, token)
+	return f.changesAfter(ctx, notifyFunc, token, true)
 }
 
 func (f *Fs) changeNotifyStartPageToken(ctx context.Context) (pageToken string, err error) {
@@ -3367,13 +3372,18 @@ func (f *Fs) changeNotifyStartPageToken(ctx context.Context) (pageToken string, 
 }
 
 func (f *Fs) changeNotifyRunner(ctx context.Context, notifyFunc func(string, fs.EntryType), startPageToken string) (newStartPageToken string, err error) {
+	return f.changesAfter(ctx, notifyFunc, startPageToken, false)
+}
+
+// changesAfter is changeNotifyRunner; with everywhere, also for changes outside My Drive. Split off for Syncative.
+func (f *Fs) changesAfter(ctx context.Context, notifyFunc func(string, fs.EntryType), startPageToken string, everywhere bool) (newStartPageToken string, err error) {
 	pageToken := startPageToken
 	for {
 		var changeList *drive.ChangeList
 
 		err = f.pacer.Call(func() (bool, error) {
 			changesCall := f.svc.Changes.List(pageToken).
-				Fields("nextPageToken,newStartPageToken,changes(fileId,removed,file(name,parents,mimeType,trashed))")
+				Fields("nextPageToken,newStartPageToken,changes(fileId,removed,file(name,parents,mimeType,trashed,shortcutDetails(targetId,targetMimeType)))") // shortcutDetails added for Syncative
 			if f.opt.ListChunk > 0 {
 				changesCall.PageSize(f.opt.ListChunk)
 			}
@@ -3386,7 +3396,7 @@ func (f *Fs) changeNotifyRunner(ctx context.Context, notifyFunc func(string, fs.
 			if f.rootFolderID == "appDataFolder" {
 				changesCall.Spaces("appDataFolder")
 			}
-			changesCall.RestrictToMyDrive(!f.opt.SharedWithMe)
+			changesCall.RestrictToMyDrive(!f.opt.SharedWithMe && !everywhere)
 			changeList, err = changesCall.Context(ctx).Do()
 			return f.shouldRetry(ctx, err)
 		})
@@ -3413,6 +3423,15 @@ func (f *Fs) changeNotifyRunner(ctx context.Context, notifyFunc func(string, fs.
 					movedDirs = append(movedDirs, path)
 				}
 			}
+			// Added for Syncative: a file, a shortcut, or the target of one, where listings saw it.
+			for _, known := range f.changePaths.pathsOf(change.FileId) {
+				kind := fs.EntryObject
+				if known.isDir {
+					kind = fs.EntryDirectory
+				}
+				pathsToClear = append(pathsToClear, entryType{path: known.path, entryType: kind})
+			}
+			var newPaths []string
 
 			// find the new path
 			if change.File != nil {
@@ -3430,12 +3449,18 @@ func (f *Fs) changeNotifyRunner(ctx context.Context, notifyFunc func(string, fs.
 							newPath := path.Join(parentPath, change.File.Name)
 							// this will now clear the actual file too
 							pathsToClear = append(pathsToClear, entryType{path: newPath, entryType: changeType})
+							newPaths = append(newPaths, newPath)
+						}
+						// Added for Syncative: the same folder seen through a shortcut to it.
+						for _, newPath := range f.changeTargetPaths(parent, change.File.Name) {
+							pathsToClear = append(pathsToClear, entryType{path: newPath, entryType: changeType})
 						}
 					}
 				} else { // a true root object that is changed
 					pathsToClear = append(pathsToClear, entryType{path: change.File.Name, entryType: changeType})
 				}
 			}
+			f.changePaths.changed(change, newPaths) // Added for Syncative
 		}
 
 		for _, dir := range movedDirs {
