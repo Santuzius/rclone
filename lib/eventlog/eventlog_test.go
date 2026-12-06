@@ -98,3 +98,51 @@ func TestPositionWaits(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The stream's report of the backend's own change keeps it trusted; a change it doesn't report in time drops the connection, so the caller lists.
+func TestExpectedChanges(t *testing.T) {
+	l := New()
+	now := time.Unix(1000, 0)
+	l.now = func() time.Time { return now }
+	dropped := false
+	l.drop = func() { dropped = true }
+	l.Connected()
+	start, _ := l.Position(context.Background())
+
+	// The report may come before the change returns.
+	done := l.expect("Dir/a.txt")
+	l.Add([]Change{{Path: "dir/A.txt"}})
+	now = now.Add(2 * ExpectWithin)
+	done(nil)
+	got, next := since(l, start)
+	if len(got) != 1 || next == "" || dropped {
+		t.Fatalf("reported change: got %v, %q, dropped %v", got, next, dropped)
+	}
+
+	// A change that failed isn't expected; one still running has no deadline yet.
+	l.expect("failed.txt")(errors.New("refused"))
+	done = l.expect("b.txt")
+	now = now.Add(2 * ExpectWithin)
+	if _, again := since(l, next); again != next {
+		t.Fatalf("change still running: got %q", again)
+	}
+	done(nil)
+	now = now.Add(ExpectWithin / 2)
+	if _, again := since(l, next); again != next {
+		t.Fatalf("change still on its way: got %q", again)
+	}
+	now = now.Add(ExpectWithin)
+	if _, again := since(l, next); again != "" || !dropped {
+		t.Fatalf("change never reported: got %q, dropped %v", again, dropped)
+	}
+	if _, err := l.Position(ctxTimeout(t)); err == nil {
+		t.Fatal("still live after dropping the connection")
+	}
+}
+
+// ctxTimeout is a context that ends soon, for a wait that should not succeed.
+func ctxTimeout(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	t.Cleanup(cancel)
+	return ctx
+}

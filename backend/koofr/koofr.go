@@ -233,7 +233,9 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	if err != nil {
 		return err
 	}
+	done := eventlog.Expect(o.fs, o.remote) // Added for Syncative: the event stream should report this change (lib/eventlog).
 	info, err := o.fs.client.FilesPutWithOptions(o.fs.mountID, dirPath, name, in, putopts)
+	done(err)
 	if err != nil {
 		return err
 	}
@@ -243,7 +245,10 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 
 // Remove deletes the remote Object
 func (o *Object) Remove(ctx context.Context) error {
-	return o.fs.client.FilesDelete(o.fs.mountID, o.fullPath())
+	done := eventlog.Expect(o.fs, o.remote) // Added for Syncative: the event stream should report this change (lib/eventlog).
+	err := o.fs.client.FilesDelete(o.fs.mountID, o.fullPath())
+	done(err)
+	return err
 }
 
 // Name returns the name of the Fs
@@ -424,7 +429,9 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 	if err != nil {
 		return nil, err
 	}
+	done := eventlog.Expect(f, src.Remote()) // Added for Syncative: the event stream should report this change (lib/eventlog).
 	info, err := f.client.FilesPutWithOptions(f.mountID, dirPath, name, in, putopts)
+	done(err)
 	if err != nil {
 		return nil, translateErrorsObject(err)
 	}
@@ -527,7 +534,9 @@ func (f *Fs) Rmdir(ctx context.Context, dir string) error {
 	if len(files) > 0 {
 		return fs.ErrorDirectoryNotEmpty
 	}
+	done := eventlog.Expect(f, dir) // Added for Syncative: the event stream should report this change (lib/eventlog).
 	err = f.client.FilesDelete(f.mountID, f.fullPath(dir))
+	done(err)
 	if err != nil {
 		return translateErrorsDir(err)
 	}
@@ -561,8 +570,10 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if err != nil {
 		return nil, fs.ErrorCantMove
 	}
+	done := eventlog.Expect(f, remote) // Added for Syncative: the event stream should report this change (lib/eventlog).
 	err = f.client.FilesMove(srcObj.fs.mountID,
 		srcObj.fs.fullPath(srcObj.remote), f.mountID, dstFullPath)
+	done(err)
 	if err != nil {
 		return nil, fs.ErrorCantMove
 	}
@@ -582,7 +593,9 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	if err != nil {
 		return fs.ErrorCantDirMove
 	}
+	done := eventlog.Expect(f, dstRemote) // Added for Syncative: the event stream should report this change (lib/eventlog).
 	err = f.client.FilesMove(srcFs.mountID, srcFullPath, f.mountID, dstFullPath)
+	done(err)
 	if err != nil {
 		return fs.ErrorCantDirMove
 	}

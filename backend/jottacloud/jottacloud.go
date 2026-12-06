@@ -1394,10 +1394,12 @@ func (f *Fs) purgeCheck(ctx context.Context, dir string, check bool) (err error)
 	}
 
 	var resp *http.Response
+	done := eventlog.Expect(f, dir) // Added for Syncative: the event stream should report this change (lib/eventlog).
 	err = f.pacer.Call(func() (bool, error) {
 		resp, err = f.jfsSrv.Call(ctx, &opts)
 		return shouldRetry(ctx, resp, err)
 	})
+	done(err)
 	if err != nil {
 		return fmt.Errorf("couldn't purge directory: %w", err)
 	}
@@ -1568,7 +1570,9 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if err := f.mkParentDir(ctx, remote); err != nil {
 		return nil, err
 	}
+	done := eventlog.Expect(f, remote) // Added for Syncative: the event stream should report this change (lib/eventlog).
 	info, err := f.copyOrMove(ctx, "mv", srcObj.filePath(), remote)
+	done(err)
 
 	if err == nil && meta != nil {
 		createTime, createTimeMeta := srcObj.parseFsMetadataTime(meta, "btime")
@@ -1626,7 +1630,9 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 		return fs.ErrorDirExists
 	}
 
+	done := eventlog.Expect(f, dstRemote) // Added for Syncative: the event stream should report this change (lib/eventlog).
 	_, err = f.copyOrMove(ctx, "mvDir", path.Join(f.fileEndpoint, f.opt.Enc.FromStandardPath(srcPath))+"/", dstRemote)
+	done(err)
 
 	if err != nil {
 		return fmt.Errorf("couldn't move directory: %w", err)
@@ -2099,7 +2105,10 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		}
 
 		// send the remaining bytes
+		// Added for Syncative: the event stream should report this upload (lib/eventlog). An allocation the server completed itself, by content it already had, may go unreported when nothing changed.
+		done := eventlog.Expect(o.fs, o.remote)
 		_, err = o.fs.apiSrv.CallJSON(ctx, &opts, nil, &result)
+		done(err)
 		if err != nil {
 			return err
 		}
@@ -2142,7 +2151,10 @@ func (o *Object) remove(ctx context.Context, hard bool) error {
 
 // Remove an object
 func (o *Object) Remove(ctx context.Context) error {
-	return o.remove(ctx, o.fs.opt.HardDelete)
+	done := eventlog.Expect(o.fs, o.remote) // Added for Syncative: the event stream should report this change (lib/eventlog).
+	err := o.remove(ctx, o.fs.opt.HardDelete)
+	done(err)
+	return err
 }
 
 // Metadata returns metadata for an object
